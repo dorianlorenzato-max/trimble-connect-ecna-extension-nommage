@@ -21,11 +21,6 @@ function renderError(container, error) {
     `;
 }
 
-// Affiche un message de bienvenue générique
-function renderWelcome(container) {
-  container.innerHTML = `<p>Bienvenue sur l'extension ECNA Nommage Docs ! Veuillez utiliser les boutons ci-dessus.</p>`;
-}
-
 // Pour afficher le chargement de sauvegarde
 function renderSaving(container) {
   container.innerHTML = `
@@ -857,9 +852,9 @@ function renderNamingControlTable(documents, conventionRules, smartParser) {
 function renderHelpCodificationPage(container) {
   container.innerHTML = `
     <h1>Aide à la Codification</h1>
-    <p>Déposez votre document et sélectionnez un dossier de destination pour commencer.
+        <p>Déposez votre document et sélectionnez un dossier de destination pour commencer.
   <span style="font-style: italic; color: #c9302c; margin-left: 10px;">
-    (seuls les dossiers où vous avez une autorisation de dépôt sont affichés)
+    (seuls les dossiers en vert acceptent le dépôt)
   </span></p>
     <div class="help-page-layout">
       <!-- Zone de dépôt de fichier -->
@@ -871,8 +866,8 @@ function renderHelpCodificationPage(container) {
       <!-- Arborescence des dossiers -->
       <div class="folder-browser-container">
         <div class="folder-legend">
-          <span class="legend-item"><span class="color-box allowed"></span> Dossier avec droit de dépot</span>
-          <span class="legend-item"><span class="color-box path"></span> Dossier Parent contenant des dossiers avec droit de dépot</span>
+          <span class="legend-item"><span class="color-box allowed"></span> Dossier avec droit de dépôt</span>
+          <span class="legend-item"><span class="color-box readonly"></span> Dossier en lecture seule (dépôt impossible)</span>
         </div>
         <ul id="folder-tree-root" class="folder-tree">
           <li>Chargement des dossiers...</li>
@@ -995,7 +990,6 @@ function renderNamingZone(container, convention) {
 export {
   renderLoading,
   renderError,
-  renderWelcome,
   renderSaving,
   renderSuccess,
   renderHomePageWithButtons,
