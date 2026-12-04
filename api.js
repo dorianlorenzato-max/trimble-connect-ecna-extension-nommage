@@ -1,6 +1,7 @@
 /**
  * Module pour la communication avec les APIs Trimble Connect.
  */
+import { getCached, setCached } from "./cache.js";
 
 // Récupère uniquement la liste des groupes d'un projet
 async function fetchProjectGroups(projectId, accessToken) {
@@ -15,16 +16,20 @@ async function fetchProjectGroups(projectId, accessToken) {
 // lecture du fichier JSON pour la configuration des flux
 async function fetchConfigurationFile(accessToken, folderId, filename) {
   const apiBaseUrl = "https://app21.connect.trimble.com/tc/api/2.0";
+  if (!folderId) return null; // Dossier de configuration pas encore créé
   try {
     const listItemsUrl = `${apiBaseUrl}/folders/${folderId}/items`;
     const itemsResponse = await fetch(listItemsUrl, {
       headers: { Authorization: `Bearer ${accessToken}` },
     });
 
-    if (!itemsResponse.ok)
-      throw new Error(
-        `Impossible de lister le contenu du dossier (Statut: ${itemsResponse.status}).`,
+    if (!response.ok) {
+      const error = new Error(
+        `Impossible de lister le contenu du dossier ${folderId} (Statut: ${response.status}).`,
       );
+      error.status = response.status; // 403 = PERMISSION_DENIED
+      throw error;
+    }
 
     const allItems = await itemsResponse.json();
     const fileInfo = allItems.find(
@@ -144,6 +149,25 @@ async function fetchFolderContents(folderId, accessToken) {
   return allItems.filter((item) => item.type === "FOLDER");
 }
 
+// Version avec cache (1h) : ne stocke que les champs utiles pour limiter la taille
+async function fetchFolderContentsCached(folderId, accessToken) {
+  const cacheKey = `folder:${folderId}`;
+  const cached = getCached(cacheKey);
+  if (cached) return cached;
+
+  const folders = await fetchFolderContents(folderId, accessToken);
+  const slimFolders = folders.map((f) => ({
+    id: f.id,
+    name: f.name,
+    parentId: f.parentId,
+    permission: f.permission,
+    hasChildren: f.hasChildren,
+    hidden: f.hidden,
+  }));
+  setCached(cacheKey, slimFolders);
+  return slimFolders;
+}
+
 // Récupère les détails de l'utilisateur actuellement connecté via l'API REST
 async function fetchLoggedInUserDetails(accessToken) {
   const userApiUrl = `https://app21.connect.trimble.com/tc/api/2.0/users/me`;
@@ -157,48 +181,10 @@ async function fetchLoggedInUserDetails(accessToken) {
   return await response.json();
 }
 
-// Récupération de l'id racine et de des Id des dossiers pour sauvegarder les json
-async function getRootFolders(triconnectAPI, accessToken) {
-  const basicProjectInfo = await triconnectAPI.project.getCurrentProject();
-  const projectId = basicProjectInfo.id;
-  const projectDetailsApiUrl = `https://app21.connect.trimble.com/tc/api/2.0/projects/${projectId}`;
-
-  const response = await fetch(projectDetailsApiUrl, {
-    headers: { Authorization: `Bearer ${accessToken}` },
-  });
-  if (!response.ok)
-    throw new Error(
-      "Impossible de récupérer les détails complets du projet via l'API REST.",
-    );
-
-  const fullProjectInfo = await response.json();
-  const rootFolderId = fullProjectInfo.rootId;
-  if (!rootFolderId)
-    throw new Error(
-      "Impossible de trouver l'ID du dossier racine dans les détails du projet.",
-    );
-
-  return await fetchFolderContents(rootFolderId, accessToken);
-}
-
-// Récupère l'ID du dossier "Configuration_Visa" (nous le renommerons en Configuration_Nommage)
-async function getConfigFolderId(triconnectAPI, accessToken) {
-  const configFolderName = "Configuration_Nommage"; // Nouveau nom de dossier de configuration
-  const rootFolders = await getRootFolders(triconnectAPI, accessToken);
-  const configFolder = rootFolders.find(
-    (folder) => folder.name === configFolderName,
-  );
-
-  if (configFolder) {
-    return configFolder.id;
-  } else {
-    console.warn(
-      `Avertissement : Le dossier nommé "${configFolderName}" est introuvable à la racine du projet. Il sera créé si une configuration est sauvegardée.`,
-    );
-    // Dans ce contexte, on ne jette pas d'erreur, car le dossier peut être créé plus tard
-    // lors de la sauvegarde de la première configuration.
-    return null;
-  }
+// Le rootId est récupéré une seule fois au démarrage (main.js)
+async function getRootFolders(rootId, accessToken) {
+  if (!rootId) throw new Error("ID du dossier racine manquant.");
+  return await fetchFolderContents(rootId, accessToken);
 }
 
 //  Nettoie un nom pour qu'il soit valide en tant que nom de dossier
@@ -451,93 +437,7 @@ async function fetchAllControlledDocuments(
 
   return allDocuments;
 }
-//  FONCTION pour récupérer tous les dossiers avec leurs détails (id, name, parentId)
-async function fetchAllProjectFoldersWithDetails(triconnectAPI, accessToken) {
-  const rootId = await getProjectRootId(triconnectAPI, accessToken);
-  const allFolders = [];
-  const foldersToScan = [rootId];
-  const scannedIds = new Set();
 
-  while (foldersToScan.length > 0) {
-    const currentFolderId = foldersToScan.shift();
-    if (scannedIds.has(currentFolderId)) continue;
-    scannedIds.add(currentFolderId);
-
-    try {
-      const folderContents = await fetchFolderContents(
-        currentFolderId,
-        accessToken,
-      );
-      for (const folder of folderContents) {
-        allFolders.push({
-          id: folder.id,
-          name: folder.name,
-          parentId: currentFolderId,
-        });
-        foldersToScan.push(folder.id);
-      }
-    } catch (error) {
-      console.warn(
-        `Impossible de scanner le dossier ${currentFolderId}.`,
-        error,
-      );
-    }
-  }
-  return allFolders;
-}
-
-// FONCTION pour vérifier la permission d'un dossier
-async function checkFolderPermission(
-  folderId,
-  accessToken,
-  userId,
-  userGroupIds,
-) {
-  const url = `https://app21.connect.trimble.com/tc/api/2.0/folders/fs/${folderId}/permissions?fields=inherited`;
-  try {
-    const response = await fetch(url, {
-      headers: { Authorization: `Bearer ${accessToken}` },
-    });
-    if (!response.ok) return null;
-
-    const permissionsData = await response.json();
-    console.log(
-      `--- Vérification Permission pour Dossier ${folderId} ---`,
-      permissionsData,
-    );
-
-    const hasAccess = (acl, permissionType) => {
-      if (!acl || !acl[permissionType] || !Array.isArray(acl[permissionType])) {
-        return false;
-      }
-      const aclList = acl[permissionType];
-      // On vérifie l'ID de l'utilisateur, OU "tous les groupes", OU l'un de ses groupes
-      return (
-        aclList.includes(userId) ||
-        aclList.includes("tc-groups:*") ||
-        userGroupIds.some((groupId) => aclList.includes(`tc-groups:${groupId}`))
-      );
-    };
-
-    const inheritedAcl = permissionsData.inheritedPermissions?.acl;
-    const directAcl = permissionsData.directPermissions?.acl;
-
-    if (
-      hasAccess(inheritedAcl, "FULL_ACCESS") ||
-      hasAccess(directAcl, "FULL_ACCESS")
-    ) {
-      return "full_access";
-    }
-    if (hasAccess(inheritedAcl, "READ") || hasAccess(directAcl, "READ")) {
-      return "read";
-    }
-
-    return null;
-  } catch (error) {
-    console.error(`Erreur de permission pour le dossier ${folderId}`, error);
-    return null;
-  }
-}
 async function uploadFileWithNewName(
   triconnectAPI,
   accessToken,
@@ -563,9 +463,11 @@ async function uploadFileWithNewName(
   });
 
   if (!initiateResponse.ok) {
-    throw new Error(
+    const error = new Error(
       `Initiation de l'upload échouée (${initiateResponse.status})`,
     );
+    error.status = initiateResponse.status;
+    throw error;
   }
 
   const uploadDetails = await initiateResponse.json();
@@ -612,9 +514,9 @@ export {
   saveConfigurationFile,
   fetchConfigurationFile,
   fetchFolderContents,
+  fetchFolderContentsCached,
   fetchLoggedInUserDetails,
   getRootFolders,
-  getConfigFolderId,
   findOrCreateFolder,
   getProjectRootId,
   recursivelyFetchAllSubfolders,
@@ -623,6 +525,4 @@ export {
   getUsersToGroupsMap,
   fetchAllControlledDocuments,
   uploadFileWithNewName,
-  fetchAllProjectFoldersWithDetails,
-  checkFolderPermission,
 };
