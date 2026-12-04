@@ -3,6 +3,7 @@ import {
   saveConfigurationFile,
   fetchConfigurationFile,
   fetchFolderContents,
+  fetchFolderContentsCached,
   fetchLoggedInUserDetails,
   getRootFolders,
   findOrCreateFolder,
@@ -12,10 +13,8 @@ import {
   recursivelyFetchAllSubfolders,
   fetchAllControlledDocuments,
   uploadFileWithNewName,
-  fetchAllProjectFoldersWithDetails,
-  checkFolderPermission,
-  fetchProjectGroups,
 } from "./api.js";
+import { initCache, removeCached, clearProjectCache } from "./cache.js";
 import {
   renderLoading,
   renderError,
@@ -53,7 +52,8 @@ import {
     finalName: null,
     convention: null,
   };
-  let folderPermissionCache = null;
+  let projectRootId = null;
+  let currentUser = null;
 
   // ==================================================================
   // == SÉQUENCE D'INITIALISATION (UNE SEULE FOIS AU DÉMARRAGE)      ==
@@ -62,7 +62,7 @@ import {
     renderLoading(mainContentDiv);
     triconnectAPI = await TrimbleConnectWorkspace.connect(
       window.parent,
-      () => {},
+      handleWorkspaceEvent,
       30000,
     );
     globalAccessToken =
@@ -72,25 +72,31 @@ import {
     const projectInfo = await triconnectAPI.project.getCurrentProject();
     currentProjectId = projectInfo.id;
 
-    const userRole = await fetchUserProjectRole(
-      currentProjectId,
-      globalAccessToken,
-    );
+    // Appels légers lancés en parallèle
+    const [userRole, loggedInUser, rootId] = await Promise.all([
+      fetchUserProjectRole(currentProjectId, globalAccessToken),
+      fetchLoggedInUserDetails(globalAccessToken),
+      getProjectRootId(triconnectAPI, globalAccessToken),
+    ]);
     isAdmin = userRole === "ADMIN";
+    currentUser = loggedInUser;
+    projectRootId = rootId;
 
-    const projectRootId = await getProjectRootId(
-      triconnectAPI,
-      globalAccessToken,
-    );
-    configFolderId = await findOrCreateFolder(
+    // Cache propre à ce projet et à cet utilisateur
+    initCache(currentProjectId, currentUser.id);
+
+    // Lecture de la racine (mise en cache, réutilisée par l'arborescence)
+    const rootFolders = await fetchFolderContentsCached(
       projectRootId,
-      CONFIG_FOLDER_NAME,
       globalAccessToken,
     );
-    if (!configFolderId)
-      throw new Error(
-        "Dossier de configuration introuvable ou impossible à créer.",
+    const configFolder = rootFolders.find((f) => f.name === CONFIG_FOLDER_NAME);
+    configFolderId = configFolder ? configFolder.id : null; // Plus de création ici
+    if (!configFolderId) {
+      console.warn(
+        `Dossier "${CONFIG_FOLDER_NAME}" absent : il sera créé par un administrateur lors de la première sauvegarde.`,
       );
+    }
 
     triconnectAPI.ui.setMenu({
       title: "ECNA Nommage Docs",
@@ -123,6 +129,41 @@ import {
   // == DÉFINITION DE TOUTES LES FONCTIONS DE L'APPLICATION         ==
   // ==================================================================
 
+  // --- Gestion des événements envoyés par Trimble Connect ---
+  function handleWorkspaceEvent(event, args) {
+    switch (event) {
+      case "extension.accessToken":
+        // Renouvellement automatique du jeton
+        if (args && args.data) {
+          globalAccessToken = args.data;
+          console.log("Jeton d'accès renouvelé.");
+        }
+        break;
+      case "extension.command":
+        // Clic sur le menu : la page Aide est déjà affichée, rien de lourd à lancer
+        break;
+      default:
+        break;
+    }
+  }
+
+  // --- Création du dossier de configuration, réservée aux administrateurs ---
+  async function ensureConfigFolder() {
+    if (configFolderId) return configFolderId;
+    if (!isAdmin) {
+      throw new Error(
+        "Le dossier de configuration n'existe pas. Seul un administrateur peut l'initialiser.",
+      );
+    }
+    configFolderId = await findOrCreateFolder(
+      projectRootId,
+      CONFIG_FOLDER_NAME,
+      globalAccessToken,
+    );
+    removeCached(`folder:${projectRootId}`); // La racine a changé
+    return configFolderId;
+  }
+
   // --- Handlers principaux (appelés par les boutons) ---
 
   async function handleHelpNamingClick() {
@@ -137,104 +178,12 @@ import {
       renderHelpCodificationPage(mainContentDiv);
       attachHelpPageListeners();
 
-      let necessaryFoldersData;
-
-      if (folderPermissionCache) {
-        necessaryFoldersData = folderPermissionCache;
-      } else {
-        const loadingText = document
-          .getElementById("folder-tree-root")
-          .querySelector("li");
-        if (loadingText)
-          loadingText.textContent = "Analyse des permissions en cours...";
-
-        const [allFolders, allProjectGroups, currentUser] = await Promise.all([
-          fetchAllProjectFoldersWithDetails(triconnectAPI, globalAccessToken),
-          fetchProjectGroups(currentProjectId, globalAccessToken),
-          fetchLoggedInUserDetails(globalAccessToken),
-        ]);
-        console.log(
-          `1. Nombre total de dossiers à analyser : ${allFolders.length}`,
-        );
-        const foldersById = new Map(allFolders.map((f) => [f.id, f]));
-        const currentUserId = currentUser.id; // C'est l'ID que nous allons comparer
-
-        // Trouver les groupes de l'utilisateur
-        const userGroupIds = [];
-        for (const group of allProjectGroups) {
-          const usersInGroup = await fetch(
-            `https://app21.connect.trimble.com/tc/api/2.0/groups/${group.id}/users`,
-            { headers: { Authorization: `Bearer ${globalAccessToken}` } },
-          ).then((res) => res.json());
-
-          if (usersInGroup.some((u) => u.id === currentUserId)) {
-            userGroupIds.push(group.id);
-          }
-        }
-        console.log(
-          `2. IDs des groupes de l'utilisateur trouvés :`,
-          userGroupIds,
-        );
-        // --- ÉTAPE 2 : IDENTIFIER LES CIBLES ET CHEMINS---
-        const permissionChecks = allFolders.map((f) =>
-          checkFolderPermission(
-            f.id,
-            globalAccessToken,
-            currentUserId,
-            userGroupIds,
-          ),
-        );
-        const results = await Promise.all(permissionChecks);
-
-        const allowedTargetIds = new Set();
-        const readablePathIds = new Set();
-        results.forEach((role, index) => {
-          const folderId = allFolders[index].id;
-          if (role === "full_access") {
-            allowedTargetIds.add(folderId);
-            readablePathIds.add(folderId);
-          } else if (role === "read") {
-            readablePathIds.add(folderId);
-          }
-        });
-        console.log(
-          `3. Nombre de dossiers "full_access" identifiés : ${allowedTargetIds.size}`,
-        );
-        console.log(
-          `4. Nombre total de dossiers "lisibles" (chemins + cibles) : ${readablePathIds.size}`,
-        );
-        // --- ÉTAPE 3 : RECONSTRUIRE L'ARBRE ---
-        const necessaryFolderIds = new Set();
-        for (const targetId of allowedTargetIds) {
-          let currentId = targetId;
-          while (currentId && foldersById.has(currentId)) {
-            if (
-              readablePathIds.has(currentId) &&
-              !necessaryFolderIds.has(currentId)
-            ) {
-              necessaryFolderIds.add(currentId);
-              const folder = foldersById.get(currentId);
-              currentId = folder ? folder.parentId : null;
-            } else {
-              break;
-            }
-          }
-        }
-        console.log(
-          `5. Nombre final de dossiers "nécessaires" à afficher : ${necessaryFolderIds.size}`,
-        );
-        necessaryFoldersData = { necessaryFolderIds, allowedTargetIds };
-        folderPermissionCache = necessaryFoldersData;
-      }
-      // --- ÉTAPE 4 : AFFICHER ---
-      const rootFolders = await getRootFolders(
-        triconnectAPI,
+      // Racine lue depuis le cache (remplie au démarrage) : 0 appel en général
+      const rootFolders = await fetchFolderContentsCached(
+        projectRootId,
         globalAccessToken,
       );
-      console.log(
-        "6. Dossiers racines du projet (avant filtre) :",
-        rootFolders.map((f) => f.name),
-      );
+
       const treeRootElement = document.getElementById("folder-tree-root");
       if (!treeRootElement) {
         console.log(
@@ -242,24 +191,30 @@ import {
         );
         return;
       }
-
       treeRootElement.innerHTML = "";
-      const filteredRootFolders = rootFolders.filter((f) =>
-        necessaryFoldersData.necessaryFolderIds.has(f.id),
-      );
-      console.log(
-        "7. Dossiers racines affichés (après filtre) :",
-        filteredRootFolders.map((f) => f.name),
-      );
-      renderPermissionAwareFolderTree(
+      renderLazyFolderTree(
         treeRootElement,
-        filteredRootFolders,
-        necessaryFoldersData,
+        filterDisplayableFolders(rootFolders),
       );
     } catch (error) {
       console.error("Erreur lors de l'affichage de la page d'aide :", error);
       renderError(mainContentDiv, error);
     }
+  }
+
+  // Filtre : masque les dossiers cachés, le dossier de configuration et ceux sans accès
+  function filterDisplayableFolders(folders) {
+    return (folders || []).filter(
+      (f) =>
+        !f.hidden &&
+        f.id !== configFolderId &&
+        (isAdmin || f.permission === "FULL_ACCESS" || f.permission === "READ"),
+    );
+  }
+
+  // Droit de dépôt : admin ou FULL_ACCESS
+  function canUploadInFolder(folder) {
+    return isAdmin || folder.permission === "FULL_ACCESS";
   }
 
   async function handleControlNamingClick() {
@@ -382,13 +337,7 @@ import {
     checkStateAndRenderNamingZone();
   }
 
-  function renderPermissionAwareFolderTree(
-    parentElement,
-    folders,
-    permissionData,
-  ) {
-    const { necessaryFolderIds, allowedTargetIds } = permissionData;
-
+  function renderLazyFolderTree(parentElement, folders) {
     if (!folders || folders.length === 0) {
       const noSubfolderItem = document.createElement("li");
       noSubfolderItem.className = "folder-item-empty";
@@ -398,16 +347,20 @@ import {
     }
 
     folders.forEach((folder) => {
-      const isAllowedTarget = allowedTargetIds.has(folder.id);
+      const isAllowedTarget = canUploadInFolder(folder);
 
       const listItem = document.createElement("li");
-      listItem.className = `folder-item ${isAllowedTarget ? "allowed-folder" : "path-folder"}`;
+      listItem.className = `folder-item ${isAllowedTarget ? "allowed-folder" : "read-only-folder"}`;
       listItem.dataset.folderId = folder.id;
       listItem.dataset.loaded = "false";
 
       const expander = document.createElement("span");
       expander.className = "expander";
-      expander.textContent = "▶ ";
+      if (folder.hasChildren) {
+        expander.textContent = "▶ ";
+      } else {
+        expander.classList.add("expander-empty"); // Garde l'alignement
+      }
 
       const folderNameSpan = document.createElement("span");
       folderNameSpan.className = "folder-name";
@@ -417,29 +370,30 @@ import {
       listItem.appendChild(folderNameSpan);
       parentElement.appendChild(listItem);
 
-      // --- Logique de Sélection (uniquement pour les dossiers autorisés) ---
+      // --- Sélection (uniquement dossiers avec droit de dépôt) ---
       if (isAllowedTarget) {
         folderNameSpan.style.cursor = "pointer";
         folderNameSpan.addEventListener("click", () => {
-          // Gère la mise en surbrillance visuelle
           document
             .querySelectorAll(".folder-item.selected")
             .forEach((el) => el.classList.remove("selected"));
           listItem.classList.add("selected");
-
-          // Met à jour l'état de l'application
           helpCodificationState.selectedFolderId = folder.id;
           checkStateAndRenderNamingZone();
         });
       } else {
         folderNameSpan.style.cursor = "default";
+        folderNameSpan.title =
+          "Lecture seule : dépôt impossible dans ce dossier";
       }
 
-      // --- Logique de Dépliement (pour tous les dossiers affichés) ---
-      expander.addEventListener("click", async () => {
-        const subList = listItem.querySelector("ul");
+      if (!folder.hasChildren) return; // Pas de flèche, pas de chargement
 
-        // Si les sous-dossiers sont déjà chargés, on les affiche/masque simplement
+      // --- Dépliement à la demande ---
+      expander.addEventListener("click", async () => {
+        if (listItem.dataset.loading === "true") return; // Anti double-clic
+
+        const subList = listItem.querySelector("ul");
         if (listItem.dataset.loaded === "true") {
           if (subList) {
             subList.style.display =
@@ -450,44 +404,45 @@ import {
           return;
         }
 
-        // Affiche un message de chargement
+        listItem.dataset.loading = "true";
         const loadingSpan = document.createElement("span");
         loadingSpan.textContent = " (chargement...)";
-        expander.style.display = "none"; // Masque l'expandeur pendant le chargement
+        expander.style.display = "none";
         listItem.insertBefore(loadingSpan, folderNameSpan);
 
         try {
-          // On récupère et on filtre les sous-dossiers
-          const subFolders = await fetchFolderContents(
+          const subFolders = await fetchFolderContentsCached(
             folder.id,
             globalAccessToken,
           );
-          const filteredSubFolders = subFolders.filter((f) =>
-            necessaryFolderIds.has(f.id),
-          );
-
           const newSubList = document.createElement("ul");
           newSubList.className = "folder-tree";
           listItem.appendChild(newSubList);
-
-          // Appel récursif pour construire le niveau suivant
-          renderPermissionAwareFolderTree(
+          renderLazyFolderTree(
             newSubList,
-            filteredSubFolders,
-            permissionData,
+            filterDisplayableFolders(subFolders),
           );
-
           listItem.dataset.loaded = "true";
-          expander.textContent = "▼ "; // Change l'icône en "déplié"
+          expander.textContent = "▼ ";
         } catch (error) {
-          console.error(`Erreur au chargement du dossier ${folder.id}`, error);
-          listItem.removeChild(loadingSpan); // S'assure que le chargement est retiré en cas d'erreur
-        } finally {
-          // Retire le message de chargement et réaffiche l'expandeur
-          if (listItem.contains(loadingSpan)) {
-            listItem.removeChild(loadingSpan);
+          if (error.status === 403) {
+            // PERMISSION_DENIED : on l'indique sans planter
+            const deniedSpan = document.createElement("span");
+            deniedSpan.className = "access-denied";
+            deniedSpan.textContent = " (accès refusé)";
+            listItem.appendChild(deniedSpan);
+            expander.textContent = "";
+            listItem.dataset.loaded = "true";
+          } else {
+            console.error(
+              `Erreur au chargement du dossier ${folder.id}`,
+              error,
+            );
           }
+        } finally {
+          if (listItem.contains(loadingSpan)) listItem.removeChild(loadingSpan);
           expander.style.display = "inline";
+          listItem.dataset.loading = "false";
         }
       });
     });
@@ -652,6 +607,18 @@ import {
       setTimeout(handleHelpNamingClick, 2000);
     } catch (error) {
       console.error("Erreur lors du dépôt du fichier :", error);
+      if (error.status === 403) {
+        // Les droits ont changé depuis la mise en cache : on vide et on recharge
+        clearProjectCache();
+        renderError(
+          mainContentDiv,
+          new Error(
+            "Vous n'avez pas (ou plus) le droit de déposer dans ce dossier. L'arborescence va être actualisée.",
+          ),
+        );
+        setTimeout(handleHelpNamingClick, 3000);
+        return;
+      }
       renderError(mainContentDiv, error);
     }
   }
@@ -751,7 +718,8 @@ import {
     renderSaving(mainContentDiv);
 
     try {
-      const loggedInUser = await fetchLoggedInUserDetails(globalAccessToken);
+      await ensureConfigFolder();
+      const loggedInUser = currentUser; // Déjà récupéré au démarrage
       const userName =
         `${loggedInUser.firstName} ${loggedInUser.lastName}`.trim();
       const today = new Date().toISOString().split("T")[0];
@@ -1089,7 +1057,7 @@ import {
             configFolderId,
             NAMING_ASSIGNMENTS_FILENAME,
           ),
-          getRootFolders(triconnectAPI, globalAccessToken),
+          getRootFolders(projectRootId, globalAccessToken),
         ]);
 
       // Stockage des données pour réutilisation
@@ -1137,6 +1105,7 @@ import {
     const finalAssignments = { ...currentAssignments, ...pendingChanges };
 
     try {
+      await ensureConfigFolder();
       await saveConfigurationFile(
         triconnectAPI,
         globalAccessToken,
@@ -1331,7 +1300,7 @@ import {
         configFolderId,
         NAMING_CONFIG_FILENAME,
       );
-      const ruleToEdit = config.rules.find(
+      const ruleToEdit = config?.rules?.find(
         (rule) => rule.name === ruleNameToEdit,
       );
 
