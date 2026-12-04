@@ -664,16 +664,28 @@ body {
 .color-box.allowed {
   background-color: #196f3d;
 } /* Vert foncé */
-.color-box.path {
-  background-color: #d17524;
-} /* Orange-marron */
+.color-box.readonly {
+  background-color: #b0b0b0;
+} /* Gris */
 
 .folder-item.allowed-folder > .folder-name {
   font-weight: bold;
   color: #196f3d; /* Vert foncé */
 }
-.folder-item.path-folder > .folder-name {
-  color: #af601a; /* Orange-marron */
+.folder-item.read-only-folder > .folder-name {
+  color: #8a8a8a; /* Gris : lecture seule */
+}
+.folder-item.read-only-folder > .folder-name:hover {
+  text-decoration: none;
+}
+.expander-empty {
+  display: inline-block;
+  width: 1em; /* Alignement des dossiers sans enfants */
+}
+.access-denied {
+  color: #c9302c;
+  font-style: italic;
+  font-size: 0.85em;
 }
 /* On retire l'icône de dossier pour utiliser un simple triangle de dépliement */
 .help-page-layout .folder-item .folder-name::before {
