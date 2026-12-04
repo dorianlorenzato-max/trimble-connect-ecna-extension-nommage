@@ -23,13 +23,10 @@ async function fetchConfigurationFile(accessToken, folderId, filename) {
       headers: { Authorization: `Bearer ${accessToken}` },
     });
 
-    if (!response.ok) {
-      const error = new Error(
-        `Impossible de lister le contenu du dossier ${folderId} (Statut: ${response.status}).`,
+    if (!itemsResponse.ok)
+      throw new Error(
+        `Impossible de lister le contenu du dossier (Statut: ${itemsResponse.status}).`,
       );
-      error.status = response.status; // 403 = PERMISSION_DENIED
-      throw error;
-    }
 
     const allItems = await itemsResponse.json();
     const fileInfo = allItems.find(
@@ -141,10 +138,13 @@ async function fetchFolderContents(folderId, accessToken) {
   const response = await fetch(listItemsUrl, {
     headers: { Authorization: `Bearer ${accessToken}` },
   });
-  if (!response.ok)
-    throw new Error(
+  if (!response.ok) {
+    const error = new Error(
       `Impossible de lister le contenu du dossier ${folderId} (Statut: ${response.status}).`,
     );
+    error.status = response.status; // 403 = PERMISSION_DENIED
+    throw error;
+  }
   const allItems = await response.json();
   return allItems.filter((item) => item.type === "FOLDER");
 }
